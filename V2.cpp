@@ -77,24 +77,13 @@ ThermalState checkThermalState() {
         state.cpu_temp_c = raw_temp / 1000.0;
         temp_file.close();
         
-        std::ifstream cur_freq_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq");
-        std::ifstream max_freq_file("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq");
-        
-        if (cur_freq_file.is_open() && max_freq_file.is_open()) {
-            int cur_freq = 0, max_freq = 0;
-            cur_freq_file >> cur_freq;
-            max_freq_file >> max_freq;
-            cur_freq_file.close();
-            max_freq_file.close();
-            
-            state.is_throttled = (cur_freq < max_freq * 0.9);
-            
-            if (state.is_throttled || state.cpu_temp_c > 70.0) {
-                state.adaptive_burst_count = 3;
-                state.resolution_scale = 0.75;
-                std::cerr << "[WARNING] Thermal throttle detected: " << state.cpu_temp_c 
-                          << "°C. Reducing burst to " << state.adaptive_burst_count << "\n";
-            }
+        // Judge by temperature only: an idle CPU also runs at a low frequency.
+        state.is_throttled = state.cpu_temp_c > 70.0;
+        if (state.is_throttled) {
+            state.adaptive_burst_count = 3;
+            state.resolution_scale = 0.75;
+            std::cerr << "[WARNING] CPU is hot: " << state.cpu_temp_c
+                      << "°C. Reducing burst to " << state.adaptive_burst_count << "\n";
         }
     }
     #else
@@ -503,7 +492,8 @@ int main() {
 
         // Descent rate: 0.25 m/s descent
         double descent_rate_ms = 0.25;  // meters per second
-        double cycle_time_s = actual_cycle_time / 1000.0;
+        // Include the sleep above, since the drone keeps descending during it.
+        double cycle_time_s = std::max(actual_cycle_time, static_cast<double>(TARGET_CYCLE_TIME_MS)) / 1000.0;
         altitude_m -= (descent_rate_ms * cycle_time_s);
 
         std::cout << "[Descent] New altitude: " << altitude_m << "m (cycle " << cycle_count << ")\n\n";
@@ -514,7 +504,7 @@ int main() {
         }
     }
 
-    if (cycle_count >= MAX_CYCLES) {
+    if (cycle_count > MAX_CYCLES) {
         std::cerr << "[Warning] Max cycles reached\n";
     }
 
