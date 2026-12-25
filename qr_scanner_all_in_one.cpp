@@ -245,19 +245,11 @@ ThermalState checkThermalState(int base_burst_count) {
         state.cpu_temp_c = raw_temp / 1000.0;
     }
 
-    std::ifstream cur_freq_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq");
-    std::ifstream max_freq_file("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq");
-    if (cur_freq_file.is_open() && max_freq_file.is_open()) {
-        long cur_freq = 0, max_freq = 0;
-        cur_freq_file >> cur_freq;
-        max_freq_file >> max_freq;
-        if (max_freq > 0) {
-            state.is_throttled = (cur_freq < max_freq * 0.9);
-        }
-    }
-
-    if (state.is_throttled || state.cpu_temp_c > 70.0) {
-        state.adaptive_burst_count = std::max(2, base_burst_count - 2);
+    // Judge by temperature only. A low CPU frequency is not a sign of
+    // throttling: the governor also lowers it whenever the CPU is idle.
+    state.is_throttled = state.cpu_temp_c > 70.0;
+    if (state.is_throttled) {
+        state.adaptive_burst_count = std::min(base_burst_count, std::max(2, base_burst_count - 2));
         std::cerr << "[WARNING] Thermal throttle: " << state.cpu_temp_c
                   << "C. Burst reduced to " << state.adaptive_burst_count << "\n";
     }
@@ -520,7 +512,9 @@ public:
                           [this] { return has_frame_; })) {
             return false;
         }
-        out = latest_.clone();
+        // Hand over the frame and mark it used, so the next call waits for a new one.
+        cv::swap(out, latest_);
+        has_frame_ = false;
         return true;
     }
 
@@ -534,7 +528,9 @@ private:
             }
             {
                 std::lock_guard<std::mutex> lock(mtx_);
-                latest_ = frame;
+                // Swap rather than assign: assigning shares pixel memory, which
+                // the next read() would overwrite while the main thread uses it.
+                cv::swap(latest_, frame);
                 has_frame_ = true;
             }
             cv_.notify_one();
@@ -845,7 +841,12 @@ bool runHookDetached(const std::string& script, const std::string& image_path,
                   << " (image saved, but not forwarded)\n";
         return false;
     }
-    std::string cmd = script + " \"" + image_path + "\" \"" + decoded_text + "\"";
+    // The QR text is untrusted: remove characters that could run extra commands.
+    std::string safe_text = decoded_text;
+    for (auto& c : safe_text) {
+        if (std::strchr("\"&|<>^%!\r\n", c)) c = '_';
+    }
+    std::string cmd = script + " \"" + image_path + "\" \"" + safe_text + "\"";
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     ZeroMemory(&si, sizeof(si));
@@ -912,7 +913,12 @@ bool sendCapture(const cv::Mat& full_res_bgr_frame, const cv::Rect& detected_box
         return false;
     }
     std::cout << "[Capture] Saved cropped QR image (" << to_save.cols << "x" << to_save.rows << ") to " << path << "\n";
-    return runHookDetached(cfg.hook_script, path, decoded_text);
+    // The photo is saved even if the hook fails. Reporting failure here would
+    // skip the cooldown and save another copy on every scan cycle.
+    if (!runHookDetached(cfg.hook_script, path, decoded_text)) {
+        std::cerr << "[Capture] Image saved, but the hook did not run\n";
+    }
+    return true;
 }
 
 // ===========================================================================
@@ -1161,7 +1167,12 @@ int main(int argc, char** argv) {
 
     const std::string window_name = "Prototype 1 - QR Scanner";
     if (cfg.show_display) {
-        cv::namedWindow(window_name, cv::WINDOW_AUTOSIZE);
+        try {
+            cv::namedWindow(window_name, cv::WINDOW_AUTOSIZE);
+        } catch (const cv::Exception&) {
+            std::cerr << "[Warning] No display available, continuing without a window\n";
+            cfg.show_display = false;
+        }
     }
 
     std::cout << "[Starting continuous QR detection loop... Press 'q' or ESC in display window to exit]\n\n";
@@ -1176,6 +1187,7 @@ int main(int argc, char** argv) {
         int best_slot = -1;
         double best_score = -1.0;
         cv::Mat last_full_frame;
+        cv::Mat best_full_frame;
 
         for (int i = 0; i < burst_count; ++i) {
             cv::Mat raw;
@@ -1190,6 +1202,7 @@ int main(int argc, char** argv) {
             if (score > best_score) {
                 best_score = score;
                 best_slot = slot;
+                best_full_frame = raw;
             }
         }
 
@@ -1232,15 +1245,12 @@ int main(int argc, char** argv) {
                                    now - last_sent_time).count();
             bool new_payload = (detection.decoded_text != last_sent_text);
             if (new_payload || since_last > cfg.cooldown_ms) {
-                cv::Mat to_send = last_full_frame.empty() ? cv::Mat() : last_full_frame;
-                cv::Mat fresh;
-                if (grabber.getLatest(fresh, 200)) to_send = fresh;
-
-                if (sendCapture(to_send, detection.detected_box, detection.decoded_text, cfg)) {
+                // Use the frame the QR was found in: the box may not match a newer one.
+                if (sendCapture(best_full_frame, detection.detected_box, detection.decoded_text, cfg)) {
                     last_sent_text = detection.decoded_text;
                     last_sent_time = now;
                     std::cout << "\n[SUCCESS] QR '" << detection.decoded_text
-                              << "' captured and forwarded via hook.\n\n";
+                              << "' captured.\n\n";
                     if (cfg.single_shot) break;
                 }
             }

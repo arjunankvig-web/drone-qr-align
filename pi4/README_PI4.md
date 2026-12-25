@@ -1,7 +1,7 @@
 # qr_scanner_pi4
 
 Raspberry Pi 4 (4GB) build of the QR scanner. Scans continuously; on a
-decoded QR, saves one full-resolution JPEG and hands it to an external
+decoded QR, saves a JPEG cropped to the code, at full camera resolution, and hands it to an external
 program via `hooks/send_capture.sh` (fork+exec, detached — never blocks
 the scan loop). Wire in the real downstream program later by editing that
 script.
@@ -36,8 +36,8 @@ Ctrl+C for clean shutdown. Auto-start on boot: see `systemd/qr-scanner.service`.
 |---|---|
 | `camera_index` | `/dev/video<N>` |
 | `req_width/height` | requested capture resolution (driver may pick nearest supported) |
-| `detect_scale` | QR search runs on a downscaled copy (0.4–0.6 recommended); the saved/sent photo is always full resolution |
-| `burst_count` | frames per sharpness-selected burst, reduced automatically under thermal throttle |
+| `detect_scale` | QR search runs on a downscaled copy (0.4–0.6 recommended); the saved photo is cropped from the full-resolution frame |
+| `burst_count` | frames per sharpness-selected burst, reduced automatically above 70 °C. Each one waits for a new camera frame, so 5 frames take about 170 ms at 30 FPS; lower it for faster scanning |
 | `require_alignment` | if `true`, only send when the QR is centered and correctly sized for `reference_distance_m` (needs a real distance/altitude reading to be meaningful — leave `false` for a plain "scan → photo → send") |
 | `cooldown_ms` | minimum gap before the same QR payload can trigger another send |
 | `single_shot` | exit after the first successful send instead of continuing to scan |
@@ -56,9 +56,9 @@ in the real one once you send it over.
   roughly quadratic in pixel count, so this is the biggest lever.
 - Camera I/O runs on its own thread so a slow USB/CSI read never stalls
   detection.
-- No artificial per-cycle delay — the loop runs as fast as the camera and
-  CPU allow. It only backs off (smaller burst) when
-  `/sys/class/thermal/thermal_zone0/temp` shows real throttling.
+- The loop runs as fast as the camera and
+  CPU allow, up to `target_cycle_ms`. It uses a smaller burst when
+  `/sys/class/thermal/thermal_zone0/temp` is above 70 °C.
 - MJPG capture + `CAP_PROP_BUFFERSIZE=1` keeps USB webcam latency down.
 - Build with `-O3 -mcpu=cortex-a72` (set automatically by `CMakeLists.txt`
   on aarch64/arm).
